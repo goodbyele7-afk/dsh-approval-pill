@@ -113,7 +113,9 @@ window.__ModuleLoader__.load({
 
     // Merge pending approvals living inside Bot Crew group cards (via local owner-authenticated HTTP endpoint)
     function mergeBotCrewApprovals(nativeItems, bcApprovals, opts = {}) {
-      const out = (nativeItems || []).slice();
+      // Only exclude exact Bot Crew session ids reported by the server; never hide origin==='side' blindly
+      const bcSessionIds = new Set(Array.isArray(opts.botSessionIds) ? opts.botSessionIds.map(String) : []);
+      const out = (nativeItems || []).filter((i) => !bcSessionIds.has(String(i.id)));
       if (!Array.isArray(bcApprovals) || !bcApprovals.length) return out;
       const existingKeys = new Set(out.filter((i) => i.approval?.key).map((i) => String(i.approval.key)));
       for (const b of bcApprovals) {
@@ -155,7 +157,8 @@ window.__ModuleLoader__.load({
     }
 
     // Track sessions that were running and just finished (without now awaiting approval) for a lightweight "done" notice.
-    function diffCompletedRuns(prevRunningMap, nextStatusMap, byIdMap = {}, existingCompleted = [], holdMs = 90 * 1000, now = Date.now()) {
+    function diffCompletedRuns(prevRunningMap, nextStatusMap, byIdMap = {}, existingCompleted = [], holdMs = 90 * 1000, now = Date.now(), botSessionIds = []) {
+      const bcSet = new Set((botSessionIds || []).map(String));
       const out = (existingCompleted || []).filter((c) => now - c.finishedAt < holdMs && !(nextStatusMap?.get?.(c.id)?.running));
       const seen = new Set(out.map((c) => c.id));
       if (!prevRunningMap || typeof prevRunningMap.forEach !== 'function') return out;
@@ -164,7 +167,7 @@ window.__ModuleLoader__.load({
         // Still running, or now waiting on an approval/question -> not a completed notification
         if (!st || st.running || st.pendingInteraction) return;
         const row = byIdMap[id] || {};
-        if (row.origin === 'subagent' || row.parentId || row.parentSessionId) return; // main-thread focus only
+        if (row.origin === 'subagent' || row.parentId || row.parentSessionId || bcSet.has(String(id))) return;
         if (seen.has(id)) return;
         seen.add(id);
         out.unshift({
@@ -172,12 +175,18 @@ window.__ModuleLoader__.load({
           title: String(meta.title || row.title || '会话'),
           cwd: String(meta.cwd || row.cwd || ''),
           shortCwd: shortCwd(meta.cwd || row.cwd || ''),
-          state: 'completed',
+          state: st.completionFailed ? 'failed' : 'completed',
           finishedAt: now,
           canJump: true,
         });
       });
       return out.slice(0, 8);
+    }
+
+    function computePollIntervalMs({ open = false, botApprovalsCount = 0, botCrewRunningCount = 0 } = {}) {
+      if (open || botApprovalsCount > 0) return 2500;
+      if (botCrewRunningCount > 0) return 3000;
+      return 12000;
     }
 
     function isMissionToggleShortcut(e) {
@@ -235,7 +244,9 @@ window.__ModuleLoader__.load({
       let prevRunning = new Map();
       let completedItems = [];
       let botCrewApprovals = [];
+      let botSessionIds = [];
       let botCrewUnavailableUntil = 0;
+      let popoverOpenCount = 0;
 
       const sources = () => {
         let list = null, statusSrc = null;
@@ -258,12 +269,15 @@ window.__ModuleLoader__.load({
             // Bot Crew absent or reloading: pause for 5 minutes, then retry (supports late install / reload)
             botCrewUnavailableUntil = Date.now() + 5 * 60 * 1000;
             botCrewApprovals = [];
+            botSessionIds = [];
             return;
           }
           const j = await r.json().catch(() => null);
           const next = (j && Array.isArray(j.items)) ? j.items : [];
-          if (JSON.stringify(next) !== JSON.stringify(botCrewApprovals)) {
+          const nextIds = (j && Array.isArray(j.sessionIds)) ? j.sessionIds.map(String) : [];
+          if (JSON.stringify(next) !== JSON.stringify(botCrewApprovals) || JSON.stringify(nextIds) !== JSON.stringify(botSessionIds)) {
             botCrewApprovals = next;
+            botSessionIds = nextIds;
             notify();
           }
         } catch {
@@ -294,7 +308,7 @@ window.__ModuleLoader__.load({
 
         // Completion diff: compare previous running snapshot against current
         if (statusMap.size || prevRunning.size) {
-          completedItems = diffCompletedRuns(prevRunning, statusMap, byId, completedItems);
+          completedItems = diffCompletedRuns(prevRunning, statusMap, byId, completedItems, 90 * 1000, Date.now(), botSessionIds);
           const nowRunning = new Map();
           for (const [id, st] of statusMap.entries()) {
             if (st?.running) nowRunning.set(id, { title: byId[id]?.title || '', cwd: byId[id]?.cwd || '' });
@@ -303,7 +317,7 @@ window.__ModuleLoader__.load({
         }
 
         const native = buildLiveItems(statusMap, byId, ctx.get('locale'), archivedIds);
-        const items = mergeBotCrewApprovals(native, botCrewApprovals, { zh: true });
+        const items = mergeBotCrewApprovals(native, botCrewApprovals, { zh: true, botSessionIds });
         // Attach non-duplicated completed rows at the end (only if not already listed in active items)
         const activeIds = new Set(items.map((i) => i.id));
         for (const c of completedItems) {
@@ -312,27 +326,58 @@ window.__ModuleLoader__.load({
         return { items, statusMap };
       };
 
+      const runPollLoop = () => {
+        timer = null;
+        if (listeners.size === 0) return;
+        let runningBotCount = 0;
+        try {
+          const sm = (ctx.get('uiSession:sessionStatus') || ctx.get('uiSession')?.sessionStatus)?.getSnapshot?.();
+          if (sm && typeof sm.get === 'function') {
+            for (const sid of botSessionIds) if (sm.get(sid)?.running) runningBotCount++;
+          }
+        } catch { /* ignore */ }
+        const delay = computePollIntervalMs({
+          open: popoverOpenCount > 0,
+          botApprovalsCount: botCrewApprovals.length,
+          botCrewRunningCount: runningBotCount,
+        });
+        timer = setTimeout(() => {
+          timer = null;
+          if (listeners.size === 0) return;
+          if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+            sync();
+            Promise.resolve(pollBotCrew()).finally(() => { notify(); runPollLoop(); });
+          } else {
+            runPollLoop();
+          }
+        }, delay);
+        if (typeof timer.unref === 'function') timer.unref();
+      };
+
       return {
         onToggle(fn) { toggleCallbacks.add(fn); return () => toggleCallbacks.delete(fn); },
         triggerToggle() { for (const fn of toggleCallbacks) { try { fn(); } catch { /* ignore */ } } },
         refresh() { notify(); },
+        setPopoverOpen(isOpen) {
+          const prev = popoverOpenCount > 0;
+          popoverOpenCount = isOpen ? popoverOpenCount + 1 : Math.max(0, popoverOpenCount - 1);
+          const next = popoverOpenCount > 0;
+          if (prev !== next && listeners.size > 0) {
+            if (timer) { clearTimeout(timer); timer = null; }
+            if (next) pollBotCrew();
+            runPollLoop();
+          }
+        },
         dismissCompleted(id) { completedItems = completedItems.filter((c) => c.id !== id); notify(); },
         toggleListenerCount() { return toggleCallbacks.size; },
         subscribe(fn) {
           sync();
           pollBotCrew();
           listeners.add(fn);
-          if (listeners.size === 1) {
-            timer = setInterval(() => {
-              if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-              sync();
-              pollBotCrew();
-              notify();
-            }, 2500);
-          }
+          if (listeners.size === 1 && !timer) runPollLoop();
           return () => {
             listeners.delete(fn);
-            if (listeners.size === 0 && timer) { clearInterval(timer); timer = null; }
+            if (listeners.size === 0 && timer) { clearTimeout(timer); timer = null; }
           };
         },
         getSnapshot() { return version; },
@@ -364,6 +409,7 @@ window.__ModuleLoader__.load({
 .mc-dot[data-tone="warn"] { background: var(--dsw-alias-state-warn-primary); }
 .mc-dot[data-tone="brand"] { background: var(--dsw-alias-brand-primary); }
 .mc-dot[data-tone="done"] { background: #16a34a; }
+.mc-dot[data-tone="err"] { background: var(--dsw-alias-state-error-primary, #dc2626); }
 .mc-popover {
   position: fixed; z-index: 9999; width: 360px; max-width: calc(100vw - 24px);
   max-height: min(440px, calc(100vh - 100px)); overflow-y: auto;
@@ -401,7 +447,7 @@ window.__ModuleLoader__.load({
         pillApprove: (n) => `${n} 待批`, pillRunning: (n) => `${n} 运行`, pillDone: (n) => `${n} 完成`, pillSep: ' · ',
         ariaOpen: '审批与运行状态', headerTitle: '审批与运行', subHint: '仅显示活跃会话',
         allow: '允许', reject: '拒绝', go: '去会话', openBotCrew: '去群聊',
-        waitingQ: '等你回答提问', waitingPlan: '等你审阅计划', running: '运行中', completed: '已完成',
+        waitingQ: '等你回答提问', waitingPlan: '等你审阅计划', running: '运行中', completed: '已完成', failedRun: '出错或已中断',
         settled: '该审批已被处理', failed: '操作失败', botTag: 'Bot 群',
         batchAllow: (n) => `全部允许（${n}）`,
         confirmBatchAllow: (n) => `确认允许这 ${n} 项？`,
@@ -411,7 +457,7 @@ window.__ModuleLoader__.load({
         pillApprove: (n) => `${n} approval`, pillRunning: (n) => `${n} running`, pillDone: (n) => `${n} done`, pillSep: ' · ',
         ariaOpen: 'Approvals & running sessions', headerTitle: 'Approvals & activity', subHint: 'Active sessions only',
         allow: 'Allow', reject: 'Reject', go: 'Open', openBotCrew: 'Open room',
-        waitingQ: 'Waiting for answer', waitingPlan: 'Plan review', running: 'Running', completed: 'Completed',
+        waitingQ: 'Waiting for answer', waitingPlan: 'Plan review', running: 'Running', completed: 'Completed', failedRun: 'Failed or aborted',
         settled: 'Already handled', failed: 'Action failed', botTag: 'Bot room',
         batchAllow: (n) => `Allow all (${n})`,
         confirmBatchAllow: (n) => `Confirm allow ${n}?`,
@@ -452,6 +498,7 @@ window.__ModuleLoader__.load({
           if (c.state === 'approval' || c.state === 'question' || c.state === 'plan-review') appr += 1;
           else if (c.state === 'running') run += 1;
           else if (c.state === 'completed') done += 1;
+          else if (c.state === 'failed') done += 1;
         }
         const parts = [];
         if (appr) parts.push(dict.pillApprove(appr));
@@ -469,6 +516,10 @@ window.__ModuleLoader__.load({
         };
 
         useEffect(() => hub.onToggle(() => togglePopover()), []);
+        useEffect(() => {
+          hub.setPopoverOpen(open);
+          return () => { if (open) hub.setPopoverOpen(false); };
+        }, [open]);
 
         useEffect(() => {
           if (!open) return undefined;
@@ -529,7 +580,7 @@ window.__ModuleLoader__.load({
               if (!uw || typeof uw.openSession !== 'function') throw new Error('uiWorkspace unavailable');
               uw.openSession(item.id);
             }
-            if (item.state === 'completed') hub.dismissCompleted(item.id);
+            if (item.state === 'completed' || item.state === 'failed') hub.dismissCompleted(item.id);
             closePopover();
           } catch (e) {
             setToast(`${dict.failed}: ${e?.message || e}`);
@@ -628,11 +679,12 @@ window.__ModuleLoader__.load({
             const isApproval = c.state === 'approval' && c.approval;
             const canAnswer = isApproval && guardRef.current.canAnswer(c.approval._raw);
             const isBusy = isApproval && busyKeys[c.approval.key];
-            const tone = c.state === 'running' ? 'brand' : (c.state === 'completed' ? 'done' : 'warn');
+            const tone = c.state === 'running' ? 'brand' : (c.state === 'completed' ? 'done' : (c.state === 'failed' ? 'err' : 'warn'));
             const statusLine = c.state === 'running' ? dict.running
               : c.state === 'question' ? dict.waitingQ
               : c.state === 'plan-review' ? dict.waitingPlan
-              : c.state === 'completed' ? dict.completed : '';
+              : c.state === 'completed' ? dict.completed
+              : c.state === 'failed' ? dict.failedRun : '';
 
             return h('div', { key: c.id, className: 'mc-row', 'data-state': c.state },
               h('div', { className: 'mc-row-top' },
@@ -734,7 +786,7 @@ window.__ModuleLoader__.load({
       },
       __helpers: {
         redactSecrets, classifySessionState, isLiveSessionState, buildLiveItems, isMissionToggleShortcut, createDecisionGuard,
-        selectBatchApprovables, formatApprovalSourceLabel, mergeBotCrewApprovals, diffCompletedRuns,
+        selectBatchApprovables, formatApprovalSourceLabel, mergeBotCrewApprovals, diffCompletedRuns, computePollIntervalMs,
       },
     };
   },
