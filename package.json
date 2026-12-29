@@ -1,0 +1,48 @@
+{
+  "name": "dsh-approval-pill",
+  "version": "1.0.0",
+  "description": "A compact approval pill in the DSH session header to approve or reject pending tool requests across sessions in place without switching conversations.",
+  "license": "MIT",
+  "author": "goodbyele7-afk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/goodbyele7-afk/dsh-approval-pill.git"
+  },
+  "homepage": "https://github.com/goodbyele7-afk/dsh-approval-pill#readme",
+  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "approval", "ui"],
+  "type": "module",
+  "engines": { "dsh": ">=0.3.0-rc.5" },
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "assets/icon-180.png",
+    "screenshots.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-session-status"
+      ]
+    }
+  }
+}

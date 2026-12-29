@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Approval Pill",
+    "description": "A compact header pill showing pending approvals across sessions and Bot rooms. Approve or reject in place without switching sessions, and hide when idle.",
+    "detail": "docs/DETAIL.md"
+  }
+}
