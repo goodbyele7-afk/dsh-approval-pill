@@ -21,6 +21,7 @@ test('manifest & cordis.patch.yml follow official store rules (no @local, dsh.bu
   assert.notEqual(pkg.private, true);
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml');
   assert.equal(pkg.dsh?.client?.platform, 'web');
+  assert.equal(pkg.engines?.dsh, '>=0.4.0-0 <0.5.0-0');
   const patch = fs.readFileSync(path.join(root, 'cordis.patch.yml'), 'utf8');
   assert.ok(patch.includes("name: 'dsh-approval-pill'"));
   assert.ok(clientSource.includes("id: 'dsh-approval-pill'"), 'client module id matches package name');
@@ -71,6 +72,55 @@ test('diffCompletedRuns detects running->done transitions and running->approval 
   ]);
   const settled2 = diffCompletedRuns(prev, nextApproval, { 's-done': { title: '网页开发' } }, [], 60000, 100000);
   assert.equal(settled2.length, 0, 'sessions now awaiting approval are not reported as completed');
+});
+
+test('Standalone (no Bot Crew): origin side sessions (official Side chat) are NEVER hidden blindly', () => {
+  const { buildLiveItems, diffCompletedRuns } = loadHelpers();
+  const byId = {
+    side1: { id: 'side1', title: 'Side chat 讨论', origin: 'side', cwd: '/proj', updatedAt: 10 },
+  };
+  const statusMap = new Map([
+    ['side1', { running: true, pendingInteraction: { kind: 'approval', key: 'sk1', toolName: 'edit', reason: '改文件', answerable: true, answer() {} } }],
+  ]);
+  // No botCrewSessionIds passed (standalone) -> side1 approval MUST be visible
+  const items = buildLiveItems(statusMap, byId, { resolveText: (x) => x }, new Set());
+  assert.equal(items.length, 1, 'side session approval remains visible when Bot Crew is absent');
+  assert.equal(items[0].id, 'side1');
+});
+
+test('Dedup by exact Bot sessionIds (not origin): hide only Bot Crew bot sessions from native list', () => {
+  const { mergeBotCrewApprovals } = loadHelpers();
+  const nativeItems = [
+    { id: 'bc-bot-1', title: 'Kimi', state: 'running' },
+    { id: 'user-side-1', title: '用户自己的侧聊', state: 'running', origin: 'side' },
+  ];
+  const out = mergeBotCrewApprovals(nativeItems, [], { botSessionIds: ['bc-bot-1'] });
+  assert.equal(out.length, 1, 'only exact Bot Crew session id removed');
+  assert.equal(out[0].id, 'user-side-1', 'other side sessions kept untouched');
+});
+
+test('Completion diff distinguishes failure (completionFailed) from normal completion', () => {
+  const { diffCompletedRuns } = loadHelpers();
+  const prev = new Map([
+    ['ok1', { running: true, title: '正常任务' }],
+    ['err1', { running: true, title: '报错任务' }],
+  ]);
+  const next = new Map([
+    ['ok1', { running: false, completionFailed: false }],
+    ['err1', { running: false, completionFailed: true }],
+  ]);
+  const byId = { ok1: { title: '正常任务' }, err1: { title: '报错任务' } };
+  const out = diffCompletedRuns(prev, next, byId, [], 60000, 100000);
+  assert.equal(out.find((x) => x.id === 'ok1').state, 'completed');
+  assert.equal(out.find((x) => x.id === 'err1').state, 'failed', 'failed session reported as failed, not completed');
+});
+
+test('Adaptive polling interval: fast (2.5s) when popover open or pending bot approvals, slow (12s) when idle', () => {
+  const { computePollIntervalMs } = loadHelpers();
+  assert.equal(computePollIntervalMs({ open: true, botApprovalsCount: 0, botCrewRunningCount: 0 }), 2500);
+  assert.equal(computePollIntervalMs({ open: false, botApprovalsCount: 2, botCrewRunningCount: 0 }), 2500);
+  assert.equal(computePollIntervalMs({ open: false, botApprovalsCount: 0, botCrewRunningCount: 3 }), 3000, 'poll faster while bot crew bots are running natively');
+  assert.equal(computePollIntervalMs({ open: false, botApprovalsCount: 0, botCrewRunningCount: 0 }), 12000);
 });
 
 test('no marketing emojis in row rendering (clean typography only)', () => {
